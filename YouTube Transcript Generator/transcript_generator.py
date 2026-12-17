@@ -78,14 +78,56 @@ def safe_filename(name: str) -> str:
     return name.strip()[:80] or "transcript"
 
 
+class _SilentLogger:
+    """Swallow yt-dlp's own messages; we report the failure ourselves.
+
+    Without this, every fallback browser that isn't installed (or whose
+    cookie file is locked) prints its own ERROR line and buries the real one.
+    """
+
+    def debug(self, msg):
+        pass
+
+    def info(self, msg):
+        pass
+
+    def warning(self, msg):
+        pass
+
+    def error(self, msg):
+        pass
+
+
+def _extract(ydl, url):
+    """extract_info that still fails for unavailable/private videos.
+
+    'ignore_no_formats_error' also lets yt-dlp return an empty stub for a
+    video that doesn't exist. If we got neither formats nor captions,
+    ask again without it so yt-dlp raises the real reason.
+    """
+    info = ydl.extract_info(url, download=False)
+    if not (
+        info.get("formats")
+        or info.get("subtitles")
+        or info.get("automatic_captions")
+    ):
+        ydl.params["ignore_no_formats_error"] = False
+        info = ydl.extract_info(url, download=False)
+    return info
+
+
 def _build_ydl(cookies_from_browser=None):
     opts = {
         "skip_download": True,
         "quiet": True,
         "no_warnings": True,
         "noprogress": True,
-        # We don't actually need a JS runtime just to read captions.
-        "extractor_args": {"youtube": {"player_client": ["android", "web"]}},
+        "logger": _SilentLogger(),
+        # We only read captions, so never fail just because YouTube didn't
+        # hand out a downloadable video/audio format.
+        "ignore_no_formats_error": True,
+        # Let yt-dlp pick its default YouTube clients: forcing old ones
+        # (e.g. "android") now returns almost no formats and breaks extraction.
     }
     if cookies_from_browser:
         opts["cookiesfrombrowser"] = (cookies_from_browser,)
@@ -97,24 +139,25 @@ def get_info(url: str):
     Extract video info. First try with no cookies; if that fails (often a
     YouTube block), retry using cookies from any installed browser.
     Returns (info_dict, note_string).
+
+    If everything fails, the error from the plain (no-cookie) attempt is
+    raised: that is the real YouTube problem. The browser retries mostly
+    fail with "couldn't read cookies", which would only mislead.
     """
-    last_err = None
     try:
         with _build_ydl() as ydl:
-            return ydl.extract_info(url, download=False), None
+            return _extract(ydl, url), None
     except Exception as e:
-        last_err = e
+        first_err = e
 
     for browser in BROWSER_COOKIE_CANDIDATES:
         try:
             with _build_ydl(cookies_from_browser=browser) as ydl:
-                info = ydl.extract_info(url, download=False)
-                return info, f"used {browser} login cookies"
-        except Exception as e:
-            last_err = e
+                return _extract(ydl, url), f"used {browser} login cookies"
+        except Exception:
             continue
 
-    raise last_err
+    raise first_err
 
 
 def _ordered_unique(seq):
@@ -252,11 +295,9 @@ def _audio_opts(tmpdir, browser=None):
         "quiet": True,
         "no_warnings": True,
         "noprogress": True,
-        # The android clients hand out media URLs without YouTube's
-        # "confirm you're not a bot" check that hits the default clients.
-        "extractor_args": {
-            "youtube": {"player_client": ["android", "android_vr", "web"]}
-        },
+        "logger": _SilentLogger(),
+        # Use yt-dlp's default YouTube clients; it keeps them up to date with
+        # whatever YouTube currently serves.
         "postprocessors": [
             {
                 "key": "FFmpegExtractAudio",
@@ -285,7 +326,9 @@ def download_audio(url, browser=None):
     attempts.append(None)  # try plain (no cookies) too
     attempts += [b for b in BROWSER_COOKIE_CANDIDATES if b != browser]
 
-    last_err = None
+    # Keep the first error: it comes from a real attempt (known-good browser
+    # or no cookies), not from a fallback browser that isn't installed.
+    first_err = None
     for attempt in _ordered_unique(attempts):
         try:
             with yt_dlp.YoutubeDL(_audio_opts(tmpdir, attempt)) as ydl:
@@ -296,11 +339,12 @@ def download_audio(url, browser=None):
             if files:
                 return files[0], tmpdir
         except Exception as e:
-            last_err = e
+            if first_err is None:
+                first_err = e
             continue
 
-    if last_err:
-        raise last_err
+    if first_err:
+        raise first_err
     return None, tmpdir
 
 
@@ -349,6 +393,10 @@ def transcribe_with_whisper(url, browser):
             print("[!] Whisper produced an empty transcript.")
             return None, None
         return text, f"Whisper '{WHISPER_MODEL}' model, detected language: {lang}"
+    except Exception as e:
+        print("[!] Audio transcription failed:")
+        print(f"    {str(e).splitlines()[0]}")
+        return None, None
     finally:
         if tmpdir and os.path.isdir(tmpdir):
             shutil.rmtree(tmpdir, ignore_errors=True)

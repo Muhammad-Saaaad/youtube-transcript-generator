@@ -101,19 +101,37 @@ def fmt_size(num):
     return "?"
 
 
+class _SilentLogger:
+    """Swallow yt-dlp's own messages; we report the failure ourselves.
+
+    Without this, every fallback browser that isn't installed (or whose
+    cookie file is locked) prints its own ERROR line and buries the real one.
+    """
+
+    def debug(self, msg):
+        pass
+
+    def info(self, msg):
+        pass
+
+    def warning(self, msg):
+        pass
+
+    def error(self, msg):
+        pass
+
+
 def _build_ydl(cookies_from_browser=None):
     opts = {
         "skip_download": True,
         "quiet": True,
         "no_warnings": True,
         "noprogress": True,
-        # Same clients as the download step - otherwise the qualities we
-        # list here won't match what the download can actually get.
-        # (YouTube hands each app client a different format list; the web
-        # client alone often hides everything above 360p.)
-        "extractor_args": {
-            "youtube": {"player_client": ["android", "android_vr", "web"]}
-        },
+        "logger": _SilentLogger(),
+        # No forced player_client: yt-dlp's defaults track what YouTube
+        # currently serves. Forcing old clients (e.g. "android") now returns
+        # almost no formats. The download step uses the same defaults, so the
+        # qualities listed here match what it can actually get.
     }
     if cookies_from_browser:
         opts["cookiesfrombrowser"] = (cookies_from_browser,)
@@ -125,24 +143,26 @@ def get_info(url: str):
     Extract video info. First try with no cookies; if that fails (often a
     YouTube block), retry using cookies from any installed browser.
     Returns (info_dict, note_string).
+
+    If everything fails, the error from the plain (no-cookie) attempt is
+    raised: that is the real YouTube problem. The browser retries mostly
+    fail with "couldn't read cookies", which would only mislead.
     """
-    last_err = None
     try:
         with _build_ydl() as ydl:
             return ydl.extract_info(url, download=False), None
     except Exception as e:
-        last_err = e
+        first_err = e
 
     for browser in BROWSER_COOKIE_CANDIDATES:
         try:
             with _build_ydl(cookies_from_browser=browser) as ydl:
                 info = ydl.extract_info(url, download=False)
                 return info, f"used {browser} login cookies"
-        except Exception as e:
-            last_err = e
+        except Exception:
             continue
 
-    raise last_err
+    raise first_err
 
 
 def video_heights(info):
@@ -182,11 +202,8 @@ def _download_opts(browser=None):
         "progress_hooks": [_progress_hook],
         "quiet": True,
         "no_warnings": True,
-        # The android clients hand out media URLs without YouTube's
-        # "confirm you're not a bot" check that hits the default clients.
-        "extractor_args": {
-            "youtube": {"player_client": ["android", "android_vr", "web"]}
-        },
+        "logger": _SilentLogger(),
+        # Use yt-dlp's default YouTube clients (see _build_ydl).
     }
     if browser:
         opts["cookiesfrombrowser"] = (browser,)
@@ -284,7 +301,9 @@ def download_video(url, browser=None):
         + [b for b in BROWSER_COOKIE_CANDIDATES if b != browser]
     )
 
-    last_err = None
+    # Keep the first error: it comes from a real attempt (known-good browser
+    # or no cookies), not from a fallback browser that isn't installed.
+    first_err = None
     for attempt in attempts:
         label = f" (cookies: {attempt})" if attempt else ""
         print(f"[*] Downloading{label}...")
@@ -295,12 +314,13 @@ def download_video(url, browser=None):
             if path:
                 return path
         except Exception as e:
-            last_err = e
+            if first_err is None:
+                first_err = e
             print("")  # leave the progress line clean before retrying
             continue
 
-    if last_err:
-        raise last_err
+    if first_err:
+        raise first_err
     return None
 
 
